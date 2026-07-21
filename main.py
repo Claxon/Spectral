@@ -799,7 +799,7 @@ class SpectrumAnalyzerApp:
                 imgui.spacing()
 
             imgui.begin_disabled(self._license.is_busy)
-            if imgui.button("Deactivate License", imgui.ImVec2(-1, 0)):
+            if imgui.button("Remove Licence from this PC", imgui.ImVec2(-1, 0)):
                 self._license.deactivate()
             imgui.end_disabled()
         else:

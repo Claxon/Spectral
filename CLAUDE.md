@@ -15,25 +15,39 @@ with PyInstaller. Repo: https://github.com/Claxon/Spectral
 - **Release:** clean rebuild → zip `dist/SpectrumAnalyzer/*` → `gh release create vX.Y.Z <zip> --target master`.
   Before zipping, delete runtime state files from the build dir so users get clean
   defaults: `imgui.ini`, `imgui_compact.ini`, `layout.version`, `app_prefs.json`,
-  `Spectrum_Analyzer.ini`, `crash.log`. (A fresh PyInstaller build already wipes
-  `dist/SpectrumAnalyzer`, but a smoke-test run recreates them.)
+  `Spectrum_Analyzer.ini`, `crash.log`, `license.json`. (A fresh PyInstaller build
+  already wipes `dist/SpectrumAnalyzer`, but a smoke-test run recreates them —
+  `license.json` in particular would ship your own activated Pro key.)
 
 ### SpectrumAnalyzer.spec — settings that must stay (each fixes a real crash/issue)
 - Exclude Qt bindings (`PyQt5/6`, `PySide2/6`) — env has several; PyInstaller refuses two.
 - `collect_all('pydantic')` + `collect_all('pydantic_core')` — imported transitively by
   `imgui_bundle.imgui_pydantic`; excluding them crashes at startup.
+- `collect_all('cryptography')` and **do not** add `cryptography` to `excludes` — it powers
+  offline KeyForge licence verification (Ed25519); its Rust/cffi backend must ship.
+- `keyforge.config.json` is bundled via `datas` (public key + tier map; safe to ship).
 - Do **not** exclude `unittest`/`doctest` — `numpy.testing` needs `unittest`.
 - `upx=False` (distribution reliability / fewer AV false positives).
 - `icon='spectral.ico'`; `hiddenimports` includes `app_icon_data`.
 
-## Licensing (important)
+## Licensing (KeyForge)
 
-`license.py` gates "Pro" features via LemonSqueezy (placeholder URLs; no live server).
-There is a **local-only developer unlock kept intentionally out of git** — `license.py`
-shows as modified in the working tree and must **not** be committed/pushed.
-**Public release exes must be built from the committed `license.py`** (temporarily
-`git checkout -- license.py`, build, then restore the local copy) so the unlock is not
-shipped. See private memory notes for specifics.
+`license.py` gates "Pro" features via **KeyForge** (self-hosted; live server at
+`https://sales.novareaction.com`). Product id `spectral`, one-off **perpetual** Pro
+tier at £15. Keys are `KF1.<payload>.<ed25519-sig>` verified **fully offline** against
+the public key embedded in `keyforge.config.json` — the app never calls the server to
+check a licence (only an opportunistic `/revocations` fetch that never locks out when
+offline). Buy page: `PURCHASE_URL` → `<serverUrl>/checkout/spectral`.
+
+- **No secret in the code:** a valid key can't be forged without the server's private
+  key, so `license.py` carries no developer unlock and is safe to commit as-is. To run
+  Pro locally, activate a real perpetual key minted from the server — it lands in
+  `license.json` (gitignored), not in the source.
+- The product/tiers/checkout copy live in KeyForge's `apps/server/src/catalog.ts`
+  (`E:\DEVELOPMENT\LicensingAPI`); changing them needs a server redeploy.
+- `is_pro` maps to `tierAtLeast("pro")`; granular feature ids
+  (`advanced-views`/`dsp`/`peak-hold`/`spectrogram`/`multi-analyzer`) are available via
+  `license.has("...")` for future per-feature gating.
 
 ## Persistence (saved on graceful window close; force-killing skips the save)
 

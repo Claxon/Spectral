@@ -1,0 +1,10 @@
+{
+  "product": "spectral",
+  "publicKey": "PTB0KdyKVxfgcBj+nsyiXBJ8X9F47M49vn0VHS2Nd9U=",
+  "serverUrl": "https://sales.novareaction.com",
+  "tiers": {
+    "free": [],
+    "pro": ["advanced-views", "dsp", "peak-hold", "spectrogram", "multi-analyzer"]
+  },
+  "tierOrder": ["free", "pro"]
+}

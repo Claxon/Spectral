@@ -1,77 +1,186 @@
-"""LemonSqueezy license management for Pro features."""
+"""KeyForge license management for Pro features.
 
-import hashlib
-import hmac
+License keys are self-contained, Ed25519-signed tokens of the form
+``KF1.<base64url-payload>.<base64url-signature>`` and are verified **entirely
+offline** against an embedded public key — the app never contacts the server to
+check a licence. The server (https://sales.novareaction.com) is only needed to
+*sell* keys. See E:/DEVELOPMENT/LicensingAPI (KeyForge) for the signing side.
+
+Because a valid token cannot be produced without the server's private key, the
+stored licence file needs no extra anti-tamper: editing the token just breaks the
+signature. There is therefore no local "developer unlock" to keep out of git — to
+run Pro locally, activate a real perpetual key minted from the server.
+"""
+
+import base64
 import json
 import os
-import platform
+import sys
 import threading
-import time
 import urllib.request
-import urllib.parse
-import urllib.error
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-# LemonSqueezy checkout URL for the Spectral Pro license.
-PURCHASE_URL = "https://novareaction.lemonsqueezy.com/checkout/buy/c4643fc9-d7dd-44cc-be99-132de184fabb"
 
-_API_BASE = "https://api.lemonsqueezy.com/v1/licenses"
+# ---------------------------------------------------------------------------
+# Public config (safe to embed/commit). Loaded from keyforge.config.json when
+# present, falling back to these constants so a frozen build still works even if
+# the JSON was not bundled.
+# ---------------------------------------------------------------------------
+_DEFAULT_CONFIG = {
+    "product": "spectral",
+    "publicKey": "PTB0KdyKVxfgcBj+nsyiXBJ8X9F47M49vn0VHS2Nd9U=",
+    "serverUrl": "https://sales.novareaction.com",
+    "tiers": {
+        "free": [],
+        "pro": ["advanced-views", "dsp", "peak-hold", "spectrogram", "multi-analyzer"],
+    },
+    "tierOrder": ["free", "pro"],
+}
 
-# How many seconds offline grace lasts since last successful server validation
-_OFFLINE_GRACE_SECONDS = 7 * 24 * 3600  # 7 days
+_TOKEN_PREFIX = "KF1"
 
-# Salt used for HMAC signing the local license cache (anti-tamper). Generated
-# from a cryptographically secure source. Keep it STABLE — changing it
-# invalidates every user's cached license and forces a re-validation.
-_SIGNING_SALT = b"Spectral_lic_v1_30ec742eae7aeddf9e2bec40cfe677862bb9140fe6de5c4cd7880ccc9ffd05c6"
+
+def _app_dir() -> Path:
+    """Directory to resolve bundled/adjacent resources from (source or frozen)."""
+    if getattr(sys, "frozen", False):
+        return Path(os.path.dirname(sys.executable))
+    return Path(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _load_config() -> dict:
+    """Load keyforge.config.json from any plausible location; else use defaults."""
+    candidates = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "keyforge.config.json")
+    candidates.append(_app_dir() / "keyforge.config.json")
+    candidates.append(Path(os.path.dirname(os.path.abspath(__file__))) / "keyforge.config.json")
+    for path in candidates:
+        try:
+            if path.exists():
+                with open(path, "r", encoding="utf-8") as fp:
+                    cfg = json.load(fp)
+                # Merge over defaults so a partial file can't break verification.
+                merged = dict(_DEFAULT_CONFIG)
+                merged.update({k: v for k, v in cfg.items() if v is not None})
+                return merged
+        except Exception:
+            continue
+    return dict(_DEFAULT_CONFIG)
+
+
+_CONFIG = _load_config()
+_PRODUCT = _CONFIG["product"]
+_TIER_ORDER = _CONFIG.get("tierOrder", ["free", "pro"])
+_TIER_FEATURES = _CONFIG.get("tiers", {})
+_SERVER_URL = str(_CONFIG.get("serverUrl", "")).rstrip("/")
+
+# Hosted checkout page for buying a Spectral Pro licence.
+PURCHASE_URL = f"{_SERVER_URL}/checkout/{_PRODUCT}" if _SERVER_URL else ""
 
 
 def _license_path() -> Path:
-    return Path(os.path.dirname(os.path.abspath(__file__))) / "license.json"
+    return _app_dir() / "license.json"
 
 
-def _machine_fingerprint() -> str:
-    """Derive a stable fingerprint from machine-specific attributes."""
-    parts = [
-        platform.node(),
-        platform.machine(),
-        platform.processor(),
-        os.name,
-    ]
-    raw = "|".join(parts).encode()
-    return hashlib.sha256(raw).hexdigest()
+def _b64url_decode(text: str) -> bytes:
+    padded = text + "=" * ((4 - len(text) % 4) % 4)
+    return base64.urlsafe_b64decode(padded)
 
 
-def _compute_signature(license_key: str, instance_id: str, validated_at: float) -> str:
-    """HMAC-sign the license data so local edits are detected."""
-    payload = f"{license_key}:{instance_id}:{validated_at:.0f}:{_machine_fingerprint()}"
-    return hmac.new(_SIGNING_SALT, payload.encode(), hashlib.sha256).hexdigest()
+def _public_key() -> Ed25519PublicKey:
+    raw = base64.b64decode(_CONFIG["publicKey"])
+    return Ed25519PublicKey.from_public_bytes(raw)
 
 
-def _verify_signature(license_key: str, instance_id: str, validated_at: float,
-                      signature: str) -> bool:
-    expected = _compute_signature(license_key, instance_id, validated_at)
-    return hmac.compare_digest(expected, signature)
+@dataclass
+class VerifyResult:
+    valid: bool = False
+    reason: str = ""
+    payload: dict = field(default_factory=dict)
+
+
+def verify_token(token: str, now: datetime | None = None) -> VerifyResult:
+    """Verify a KF1 licence token fully offline against the embedded public key.
+
+    Checks, in order: token shape, Ed25519 signature (over the exact encoded
+    payload bytes that travel in the token), product match, and expiry.
+    """
+    now = now or datetime.now(timezone.utc)
+    parts = (token or "").strip().split(".")
+    if len(parts) != 3 or parts[0] != _TOKEN_PREFIX:
+        return VerifyResult(False, "malformed")
+    _, encoded_payload, encoded_sig = parts
+
+    try:
+        signature = _b64url_decode(encoded_sig)
+        _public_key().verify(signature, encoded_payload.encode("ascii"))
+    except InvalidSignature:
+        return VerifyResult(False, "bad-signature")
+    except Exception:
+        return VerifyResult(False, "bad-signature")
+
+    try:
+        payload = json.loads(_b64url_decode(encoded_payload).decode("utf-8"))
+    except Exception:
+        return VerifyResult(False, "malformed")
+
+    if payload.get("product") != _PRODUCT:
+        return VerifyResult(False, "wrong-product", payload)
+
+    expires = payload.get("expires")
+    if expires:
+        try:
+            exp_dt = datetime.fromisoformat(str(expires).replace("Z", "+00:00"))
+            if exp_dt.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+            if exp_dt <= now:
+                return VerifyResult(False, "expired", payload)
+        except Exception:
+            pass  # unparseable expiry — treat as non-expiring rather than lock out
+
+    return VerifyResult(True, "", payload)
+
+
+def _resolve_features(payload: dict) -> set[str]:
+    feats = set(payload.get("features") or [])
+    tier = payload.get("tier")
+    if tier and tier in _TIER_FEATURES:
+        feats.update(_TIER_FEATURES[tier])
+    return feats
+
+
+def _tier_at_least(payload: dict, minimum: str) -> bool:
+    tier = payload.get("tier")
+    if not tier:
+        return False
+    try:
+        return _TIER_ORDER.index(tier) >= _TIER_ORDER.index(minimum)
+    except ValueError:
+        return False
 
 
 @dataclass
 class _LicenseData:
-    license_key: str = ""
-    instance_id: str = ""
-    validated_at: float = 0.0   # unix timestamp of last successful server validation
-    signature: str = ""         # HMAC of the above fields
+    token: str = ""
 
 
 class LicenseManager:
     def __init__(self):
         self._data = _LicenseData()
+        self._payload: dict = {}
         self._is_pro: bool = False
         self._status_message: str = ""
         self._busy: bool = False
         self._lock = threading.Lock()
         self._load()
+
+    # ---- public state ----------------------------------------------------
 
     @property
     def is_pro(self) -> bool:
@@ -87,186 +196,134 @@ class LicenseManager:
 
     @property
     def has_key(self) -> bool:
-        return bool(self._data.license_key)
+        return bool(self._data.token)
+
+    @property
+    def tier(self) -> str:
+        return self._payload.get("tier", "") if self._is_pro else ""
+
+    def has(self, feature: str) -> bool:
+        """True if the active licence grants `feature` (offline UX gating)."""
+        if not self._is_pro:
+            return False
+        return feature in _resolve_features(self._payload)
+
+    def checkout_url(self) -> str:
+        return PURCHASE_URL
+
+    # ---- lifecycle -------------------------------------------------------
 
     def validate_on_startup(self):
-        """Validate saved license in background thread. Call once at startup."""
-        if not self._data.license_key or not self._data.instance_id:
+        """Verify the saved key offline, then opportunistically check revocation.
+
+        The offline verify is instant and authoritative; the revocation refresh is
+        best-effort and NEVER deactivates a valid licence when offline.
+        """
+        if not self._data.token:
             return
-        # Check signature before even attempting validation
-        if not self._verify_local():
+        result = verify_token(self._data.token)
+        if result.valid and _tier_at_least(result.payload, "pro"):
+            self._payload = result.payload
+            with self._lock:
+                self._is_pro = True
+                self._status_message = "Pro licence active"
+            # Fire-and-forget revocation check (safe offline).
+            threading.Thread(target=self._refresh_revocation, daemon=True).start()
+        else:
+            # Stored key no longer verifies (tampered, wrong product, expired, or a
+            # leftover key from the old licensing system) — clear it.
+            self._payload = {}
             self._data = _LicenseData()
             self._delete_file()
-            return
-        self._run_in_background(self._do_validate)
+            with self._lock:
+                self._is_pro = False
 
     def activate(self, license_key: str):
-        """Activate a license key in background thread."""
+        """Activate a licence key. Verification is offline and instant."""
         if self._busy:
             return
-        self._data.license_key = license_key.strip()
-        self._run_in_background(self._do_activate)
-
-    def deactivate(self):
-        """Deactivate the current license in background thread."""
-        if self._busy or not self._data.license_key:
+        key = (license_key or "").strip()
+        if not key:
+            with self._lock:
+                self._status_message = "Please enter a licence key."
             return
-        self._run_in_background(self._do_deactivate)
 
-    def _verify_local(self) -> bool:
-        """Check that the saved license data hasn't been tampered with."""
-        if not self._data.signature:
-            return False
-        return _verify_signature(
-            self._data.license_key,
-            self._data.instance_id,
-            self._data.validated_at,
-            self._data.signature,
-        )
-
-    def _run_in_background(self, target):
         self._busy = True
         self._status_message = "Checking..."
-        t = threading.Thread(target=target, daemon=True)
-        t.start()
-
-    def _do_activate(self):
         try:
-            instance_name = platform.node() or "SpectrumAnalyzer"
-            data = urllib.parse.urlencode({
-                "license_key": self._data.license_key,
-                "instance_name": instance_name,
-            }).encode()
-            req = urllib.request.Request(
-                f"{_API_BASE}/activate",
-                data=data,
-                headers={"Accept": "application/json"},
-            )
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                result = json.loads(resp.read().decode())
-
-            if result.get("activated"):
-                instance = result.get("instance", {})
-                self._data.instance_id = instance.get("id", "")
-                self._data.validated_at = time.time()
-                self._data.signature = _compute_signature(
-                    self._data.license_key,
-                    self._data.instance_id,
-                    self._data.validated_at,
-                )
-                self._save()
-                with self._lock:
-                    self._is_pro = True
-                    self._status_message = "License activated!"
-            else:
-                error = result.get("error", "Activation failed")
+            result = verify_token(key)
+            if not result.valid:
                 with self._lock:
                     self._is_pro = False
-                    self._status_message = f"Error: {error}"
-        except urllib.error.HTTPError as e:
-            body = e.read().decode() if e.fp else ""
-            try:
-                err_data = json.loads(body)
-                msg = err_data.get("error", str(e))
-            except Exception:
-                msg = str(e)
+                    self._status_message = f"Error: {self._reason_text(result.reason)}"
+                return
+            if not _tier_at_least(result.payload, "pro"):
+                with self._lock:
+                    self._is_pro = False
+                    self._status_message = "This key does not include Pro."
+                return
+            self._data.token = key
+            self._payload = result.payload
+            self._save()
             with self._lock:
-                self._is_pro = False
-                self._status_message = f"Error: {msg}"
-        except Exception as e:
-            with self._lock:
-                self._is_pro = False
-                self._status_message = f"Error: {e}"
+                self._is_pro = True
+                self._status_message = "Licence activated!"
         finally:
             self._busy = False
 
-    def _do_validate(self):
-        try:
-            data = urllib.parse.urlencode({
-                "license_key": self._data.license_key,
-                "instance_id": self._data.instance_id,
-            }).encode()
-            req = urllib.request.Request(
-                f"{_API_BASE}/validate",
-                data=data,
-                headers={"Accept": "application/json"},
-            )
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                result = json.loads(resp.read().decode())
+    def deactivate(self):
+        """Remove the licence from this machine (offline, instant)."""
+        if self._busy or not self._data.token:
+            return
+        self._data = _LicenseData()
+        self._payload = {}
+        self._delete_file()
+        with self._lock:
+            self._is_pro = False
+            self._status_message = "Licence removed"
 
-            if result.get("valid"):
-                # Refresh the validation timestamp and re-sign
-                self._data.validated_at = time.time()
-                self._data.signature = _compute_signature(
-                    self._data.license_key,
-                    self._data.instance_id,
-                    self._data.validated_at,
-                )
-                self._save()
-                with self._lock:
-                    self._is_pro = True
-                    self._status_message = "License valid"
-            else:
-                error = result.get("error", "Invalid license")
-                self._data = _LicenseData()
-                self._delete_file()
-                with self._lock:
-                    self._is_pro = False
-                    self._status_message = f"License invalid: {error}"
+    # ---- internals -------------------------------------------------------
+
+    @staticmethod
+    def _reason_text(reason: str) -> str:
+        return {
+            "malformed": "not a valid licence key",
+            "bad-signature": "invalid licence key",
+            "wrong-product": "this key is for a different product",
+            "expired": "this licence has expired",
+        }.get(reason, reason or "invalid licence key")
+
+    def _refresh_revocation(self):
+        """Best-effort: if the server lists this key's id as revoked, drop it.
+
+        Never punishes the user when offline or the server is unreachable.
+        """
+        if not _SERVER_URL:
+            return
+        lic_id = self._payload.get("id")
+        if not lic_id:
+            return
+        try:
+            req = urllib.request.Request(
+                f"{_SERVER_URL}/revocations", headers={"Accept": "application/json"}
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                body = json.loads(resp.read().decode())
+            revoked = set(body.get("revoked") or [])
         except Exception:
-            # Network error — allow offline grace if last validation was recent enough
-            age = time.time() - self._data.validated_at
-            if self._data.validated_at > 0 and age < _OFFLINE_GRACE_SECONDS:
-                days_left = int((_OFFLINE_GRACE_SECONDS - age) / 86400)
-                with self._lock:
-                    self._is_pro = True
-                    self._status_message = f"License (offline, {days_left}d grace)"
-            else:
-                with self._lock:
-                    self._is_pro = False
-                    self._status_message = "License expired (offline too long)"
-        finally:
-            self._busy = False
-
-    def _do_deactivate(self):
-        try:
-            data = urllib.parse.urlencode({
-                "license_key": self._data.license_key,
-                "instance_id": self._data.instance_id,
-            }).encode()
-            req = urllib.request.Request(
-                f"{_API_BASE}/deactivate",
-                data=data,
-                headers={"Accept": "application/json"},
-            )
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                result = json.loads(resp.read().decode())
-
-            if result.get("deactivated"):
-                self._data = _LicenseData()
-                self._delete_file()
-                with self._lock:
-                    self._is_pro = False
-                    self._status_message = "License deactivated"
-            else:
-                error = result.get("error", "Deactivation failed")
-                with self._lock:
-                    self._status_message = f"Error: {error}"
-        except Exception as e:
+            return  # offline / unreachable — leave the licence intact
+        if lic_id in revoked:
+            self._data = _LicenseData()
+            self._payload = {}
+            self._delete_file()
             with self._lock:
-                self._status_message = f"Error: {e}"
-        finally:
-            self._busy = False
+                self._is_pro = False
+                self._status_message = "Licence revoked"
 
     def _save(self):
         try:
-            with open(_license_path(), "w") as fp:
-                json.dump({
-                    "license_key": self._data.license_key,
-                    "instance_id": self._data.instance_id,
-                    "validated_at": self._data.validated_at,
-                    "signature": self._data.signature,
-                }, fp, indent=2)
+            with open(_license_path(), "w", encoding="utf-8") as fp:
+                json.dump({"token": self._data.token}, fp, indent=2)
         except Exception as e:
             print(f"Failed to save license: {e}")
 
@@ -275,12 +332,12 @@ class LicenseManager:
         if not path.exists():
             return
         try:
-            with open(path, "r") as fp:
+            with open(path, "r", encoding="utf-8") as fp:
                 data = json.load(fp)
-            self._data.license_key = data.get("license_key", "")
-            self._data.instance_id = data.get("instance_id", "")
-            self._data.validated_at = data.get("validated_at", 0.0)
-            self._data.signature = data.get("signature", "")
+            # New format: {"token": "KF1..."}. Old LemonSqueezy caches
+            # ({"license_key": ...}) have no token and are simply ignored, so the
+            # user re-activates with a KeyForge key.
+            self._data.token = data.get("token", "")
         except Exception as e:
             print(f"Failed to load license: {e}")
 
