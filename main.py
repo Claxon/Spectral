@@ -550,20 +550,6 @@ class SpectrumAnalyzerApp:
                         webbrowser.open(PURCHASE_URL)
                 imgui.end_menu()
 
-            # Right-aligned buttons
-            if is_pro:
-                imgui.same_line(imgui.get_window_width() - 120)
-                if imgui.small_button("+ Add Analyzer"):
-                    self._add_instance()
-            else:
-                imgui.same_line(imgui.get_window_width() - 140)
-                imgui.push_style_color(imgui.Col_.button, imgui.ImVec4(0.16, 0.55, 0.94, 1.0))
-                imgui.push_style_color(imgui.Col_.button_hovered, imgui.ImVec4(0.22, 0.62, 1.0, 1.0))
-                imgui.push_style_color(imgui.Col_.button_active, imgui.ImVec4(0.12, 0.48, 0.85, 1.0))
-                if imgui.small_button("Upgrade to Pro"):
-                    self._show_license_modal = True
-                imgui.pop_style_color(3)
-
             imgui.end_menu_bar()
 
         self._toolbar_height = imgui.get_window_height()
@@ -1143,10 +1129,11 @@ def main():
     runner_params.app_window_params.window_geometry.size = (1400, 800)
     # Remember and restore the OS window size/position across runs.
     runner_params.app_window_params.restore_previous_geometry = True
-    runner_params.app_window_params.borderless = True
-    runner_params.app_window_params.borderless_movable = True
-    runner_params.app_window_params.borderless_resizable = True
-    runner_params.app_window_params.borderless_closable = True
+    # Use the native OS window decorations (title bar with minimize / maximize /
+    # close buttons). Borderless mode drops those buttons — hello_imgui only draws
+    # a minimal close glyph, which also collides with the right-aligned toolbar
+    # buttons — so keep the standard Windows caption instead.
+    runner_params.app_window_params.borderless = False
     runner_params.imgui_window_params.default_imgui_window_type = (
         hello_imgui.DefaultImGuiWindowType.no_default_window
     )
