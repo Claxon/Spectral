@@ -49,6 +49,31 @@ offline). Buy page: `PURCHASE_URL` → `<serverUrl>/checkout/spectral`.
   (`advanced-views`/`dsp`/`peak-hold`/`spectrogram`/`multi-analyzer`) are available via
   `license.has("...")` for future per-feature gating.
 
+## Marketing site & monetisation (MONEY-8)
+
+Spectral is sold **freemium, one-time**: **Free** (Bar view + L/R level meters + OBS
+overlay + compact/themes, forever) vs **Pro £15 one-time perpetual** (the other six
+visualisations — Line, Spectrogram, Waterfall, 3D Waterfall, Radial, Scope/Combined —
+plus full DSP controls, peak-hold meters and multiple analyzers). Catalog: `spectral`
+in KeyForge `apps/server/src/catalog.ts`. Checkout is **live**: `https://sales.novareaction.com/checkout/spectral`.
+
+- `site/` — self-contained static marketing site (`index.html` + `assets/logo.png` +
+  `assets/favicon.ico`; no build step, no external requests). Dark themed, responsive,
+  reduced-motion aware. The hero shows a **live animated `<canvas>` Bar-view illustration**
+  + peak-hold meters (pure JS, captioned as an illustration); the "Views" gallery renders
+  each visualisation mode as inline SVG.
+- **Download button → GitHub releases** (`https://github.com/Claxon/Spectral/releases/latest`).
+  The repo is **public** and the latest release (**v1.3.0**, `Spectral-v1.3.0-win64.zip`)
+  already exists, so the button resolves. No VPS-hosted zip needed.
+- **Buy button → the live checkout** (`/checkout/spectral`).
+- **Deploy target:** `https://spectral.novareaction.com` on the secondconflict VPS,
+  nginx vhost `aa-spectral-marketing.conf`, served via the Cloudflare `*.novareaction.com`
+  wildcard (+ wildcard TLS). The subdomain already resolves through the wildcard — **no
+  Cloudflare/DNS change needed.** Site files are uploaded to
+  `/var/www/vhosts/secondconflict.com/spectral-site`; the vhost conf is **staged** in that
+  dir. Go-live (install the conf into `/etc/nginx/conf.d/` + `killall -HUP nginx`) is the
+  one classifier-gated, user-run step — the same nginx reload also activates Pixonier.
+
 ## Persistence (saved on graceful window close; force-killing skips the save)
 
 - **Layout:** `imgui.ini` (normal mode) and `imgui_compact.ini` (compact mode), via
