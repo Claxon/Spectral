@@ -25,6 +25,8 @@ from pathlib import Path
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
+import nova_updater
+
 
 # ---------------------------------------------------------------------------
 # Public config (safe to embed/commit). Loaded from keyforge.config.json when
@@ -168,6 +170,9 @@ def _tier_at_least(payload: dict, minimum: str) -> bool:
 @dataclass
 class _LicenseData:
     token: str = ""
+    # A key removed here (or revoked). Nova Updater keeps writing the account's key to
+    # its file, so without this the same key would come straight back.
+    ignored: str = ""
 
 
 class LicenseManager:
@@ -220,6 +225,7 @@ class LicenseManager:
         best-effort and NEVER deactivates a valid licence when offline.
         """
         if not self._data.token:
+            self.adopt_nova_key()
             return
         result = verify_token(self._data.token)
         if result.valid and _tier_at_least(result.payload, "pro"):
@@ -237,6 +243,34 @@ class LicenseManager:
             self._delete_file()
             with self._lock:
                 self._is_pro = False
+            self.adopt_nova_key()
+
+    def adopt_nova_key(self) -> bool:
+        """Activate the key Nova Updater wrote for the signed-in person, if any.
+
+        Called at startup and every few seconds while in free mode, so buying Pro
+        unlocks a running app. Never replaces a working key.
+        """
+        if self._is_pro or self._busy:
+            return False
+        path = nova_updater.license_key_path()
+        try:
+            key = path.read_text(encoding="utf-8").strip() if path else ""
+        except (OSError, ValueError):
+            return False
+        if not key or key == self._data.ignored:
+            return False
+        result = verify_token(key)
+        if not result.valid or not _tier_at_least(result.payload, "pro"):
+            return False
+        self._data = _LicenseData(token=key)
+        self._payload = result.payload
+        self._save()
+        with self._lock:
+            self._is_pro = True
+            self._status_message = "Pro licence active (from Nova Updater)"
+        threading.Thread(target=self._refresh_revocation, daemon=True).start()
+        return True
 
     def activate(self, license_key: str):
         """Activate a licence key. Verification is offline and instant."""
@@ -262,7 +296,7 @@ class LicenseManager:
                     self._is_pro = False
                     self._status_message = "This key does not include Pro."
                 return
-            self._data.token = key
+            self._data = _LicenseData(token=key)
             self._payload = result.payload
             self._save()
             with self._lock:
@@ -275,9 +309,7 @@ class LicenseManager:
         """Remove the licence from this machine (offline, instant)."""
         if self._busy or not self._data.token:
             return
-        self._data = _LicenseData()
-        self._payload = {}
-        self._delete_file()
+        self._forget_key()
         with self._lock:
             self._is_pro = False
             self._status_message = "Licence removed"
@@ -313,17 +345,24 @@ class LicenseManager:
         except Exception:
             return  # offline / unreachable — leave the licence intact
         if lic_id in revoked:
-            self._data = _LicenseData()
-            self._payload = {}
-            self._delete_file()
+            self._forget_key()
             with self._lock:
                 self._is_pro = False
                 self._status_message = "Licence revoked"
 
+    def _forget_key(self):
+        """Drop the current key and remember not to take it back from Nova Updater."""
+        self._data = _LicenseData(ignored=self._data.token)
+        self._payload = {}
+        self._save()
+
     def _save(self):
         try:
             with open(_license_path(), "w", encoding="utf-8") as fp:
-                json.dump({"token": self._data.token}, fp, indent=2)
+                data = {"token": self._data.token}
+                if self._data.ignored:
+                    data["ignored"] = self._data.ignored
+                json.dump(data, fp, indent=2)
         except Exception as e:
             print(f"Failed to save license: {e}")
 
@@ -338,6 +377,7 @@ class LicenseManager:
             # ({"license_key": ...}) have no token and are simply ignored, so the
             # user re-activates with a KeyForge key.
             self._data.token = data.get("token", "")
+            self._data.ignored = data.get("ignored", "")
         except Exception as e:
             print(f"Failed to load license: {e}")
 

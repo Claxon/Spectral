@@ -23,6 +23,7 @@ from renderer import Renderer
 from settings_ui import SettingsUI
 from themes import THEMES, apply_imgui_theme
 from license import LicenseManager, PURCHASE_URL
+import nova_updater
 
 # Bump this when the built-in default window layout changes, to force a one-time
 # reset of users' saved layout so they pick up the new arrangement.
@@ -185,6 +186,8 @@ class SpectrumAnalyzerApp:
         self._show_license_modal: bool = False
         self._license_key_buf: str = ""
         self._license_modal_open_time: float = 0.0
+        self._next_nova_check: float = 0.0
+        self._nova_installed: bool = nova_updater.is_installed()
 
         # Splash screen
         self._splash_active: bool = True
@@ -219,6 +222,7 @@ class SpectrumAnalyzerApp:
         apply_imgui_theme(THEMES[saved_config.color_theme])
 
         self._license.validate_on_startup()
+        nova_updater.register()
         self._splash_start_time = time.time()
 
         # Create first analyzer with saved config
@@ -241,6 +245,11 @@ class SpectrumAnalyzerApp:
             else:
                 self._render_splash(elapsed)
                 return  # Don't render normal UI while splash is active
+
+        # Pro bought in Nova Updater unlocks the running app.
+        if t >= self._next_nova_check:
+            self._next_nova_check = t + 5.0
+            self._license.adopt_nova_key()
 
         # Apply window-manager state and mode transitions.
         if not self._icon_set:
@@ -548,6 +557,12 @@ class SpectrumAnalyzerApp:
                     if imgui.menu_item("Buy Pro License (15 GBP)", "", False, True)[0]:
                         import webbrowser
                         webbrowser.open(PURCHASE_URL)
+                imgui.separator()
+                if not self._nova_installed:
+                    if imgui.menu_item("Get Automatic Updates (Nova Updater)", "", False, True)[0]:
+                        import webbrowser
+                        webbrowser.open(nova_updater.GET_URL)
+                imgui.text_disabled(f"Spectral {nova_updater.app_version()}")
                 imgui.end_menu()
 
             imgui.end_menu_bar()

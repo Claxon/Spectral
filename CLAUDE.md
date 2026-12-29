@@ -12,12 +12,21 @@ with PyInstaller. Repo: https://github.com/Claxon/Spectral
 - **Build:** `python -m PyInstaller --noconfirm SpectrumAnalyzer.spec`
   → one-folder build in `dist/SpectrumAnalyzer/`. Requires **Python 3.13 at `C:/Python313`**
   (the spec pins native binary paths there).
-- **Release:** clean rebuild → zip `dist/SpectrumAnalyzer/*` → `gh release create vX.Y.Z <zip> --target master`.
-  Before zipping, delete runtime state files from the build dir so users get clean
-  defaults: `imgui.ini`, `imgui_compact.ini`, `layout.version`, `app_prefs.json`,
-  `Spectrum_Analyzer.ini`, `crash.log`, `license.json`. (A fresh PyInstaller build
-  already wipes `dist/SpectrumAnalyzer`, but a smoke-test run recreates them —
-  `license.json` in particular would ship your own activated Pro key.)
+- **Release:** bump `VERSION`, run `C:/Python313/python.exe release.py` (builds in `build/release`,
+  refuses to zip runtime state such as `license.json`, writes `dist/Spectral-v<version>-win64.zip`),
+  then `gh release create vX.Y.Z <zip> --target master` **and**, in `E:\DEVELOPMENT\NovaUpdater`,
+  `npm run publish -- spectral`. Don't build a release into `dist/SpectrumAnalyzer`: that wipes the
+  Pro key and settings of the copy run from there.
+
+## Nova Updater
+
+App id `spectral`, a **free** app in the library with Pro as its upgrade (`store` block in KeyForge's
+`catalog.ts`; `spectral` in NovaUpdater's `apps.json`). `nova_updater.py`:
+- A packaged build registers at each start (`%LOCALAPPDATA%\NovaUpdater\apps\spectral.json`, kind `zip`).
+- Nova Updater writes the account's key to `%APPDATA%\Spectral\license.key`. `license.adopt_nova_key()`
+  takes it at startup and every 5 s in free mode, never over a working key. A key removed in the app
+  is remembered as `ignored` in `license.json` so it doesn't come straight back.
+- Spectral never installs Nova Updater itself (the site promises no installer); the License menu offers it.
 
 ### SpectrumAnalyzer.spec — settings that must stay (each fixes a real crash/issue)
 - Exclude Qt bindings (`PyQt5/6`, `PySide2/6`) — env has several; PyInstaller refuses two.
@@ -123,5 +132,6 @@ crash. Also note the **2.5s splash screen** shows a window first — wait >3s be
 `main.py` app + windowing/layout/menus · `config.py` AppConfig + settings/prefs/ini paths ·
 `audio_capture.py` WASAPI/sounddevice capture + device monitor · `dsp.py` FFT/windowing/
 weighting · `renderer.py` ImPlot drawing + level meters · `settings_ui.py` settings panel ·
-`themes.py` color themes · `license.py` Pro gating · `obs_server.py` Flask OBS overlay
+`themes.py` color themes · `license.py` Pro gating · `nova_updater.py` version + Nova Updater registration ·
+`release.py` release zip · `obs_server.py` Flask OBS overlay
 server · `ring_buffer.py` audio ring buffer · `app_icon_data.py` embedded icon pixels.
